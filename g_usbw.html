@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>KLAP_ANA_BLE - V1.3</title>
+    <title>KLAP_ANA_BLE - V1.4</title>
     <style>
 :root { 
     --hrc-red: #E4002B; 
@@ -342,16 +342,16 @@ const PULSE_UUID = "f4deb353-a4cf-4ffb-badb-2a5f2e3bb630";
 const USB_PRIORITY_HOLD_MS = 2500;
 const MIN_TACHO_SCALE = 0.5;
 const MAX_TACHO_SCALE = 3.0;
+const RPM_SMOOTH_FACTOR = 0.15;
 
 let swState = 0, startTime = 0, lapStartTime = 0, lapRecords = [], gpsPoints = [];
-let currentRPM = 0, currentTemp = null, device = null, nmeaBuffer = '', lastPos = null;
+let currentRPM = 0, displayedRPM = 0, currentTemp = null, device = null, nmeaBuffer = '', lastPos = null;
 let lines = { startLine: null, s1Line: null, s2Line: null, s3Line: null };
 let currentSpeedKmh = 0, maxSpeedInLap = 0, maxRpmInLap = 0;
 let isFrozen = false, freezeDisplayTime = "", freezeUntil = 0;
 let pulsePerRev = 1, cooldownMs = 30000, validDirection = null;
 let s1_abs = 0, s2_abs = 0, s3_abs = 0, lastPassedSectorTime = 0;
 let sectorDirections = { s1: null, s2: null, s3: null };
-let lastValidRPM = 0;
 let lastTempUpdateTime = 0;
 let gpsWatchdogTimeout = null;
 let lastUsbFixTime = 0;
@@ -506,19 +506,21 @@ function handleBleTelemetryPacket(dataView) {
     const hzVal = dataView.getUint16(11, true);
     const nowMs = Date.now();
 
+    // 1. 回転数（Hz -> RPM）：急変差額フィルターを外し、上限のみチェック
     const ppr = pulsePerRev > 0 ? pulsePerRev : 1;
     const rawRPM = (hzVal * 60) / ppr;
-    if (rawRPM < 18000 && (lastValidRPM === 0 || Math.abs(rawRPM - lastValidRPM) < 3000)) {
+    if (rawRPM >= 0 && rawRPM < 18000) {
         currentRPM = rawRPM;
-        lastValidRPM = rawRPM;
     }
 
+    // 2. 水温（1秒ごとに表示更新、値は常に保持）
     currentTemp = tempC;
     if (nowMs - lastTempUpdateTime >= 1000) {
         document.getElementById('temp_val').textContent = currentTemp;
         lastTempUpdateTime = nowMs;
     }
 
+    // 3. USB GPSが優先有効な間はBLE側の座標・速度をスキップ
     if (isUsbPositionActive(nowMs)) {
         return;
     }
@@ -805,12 +807,15 @@ function updateLapList() {
 function mainLoop() {
     resizeCanvas();
     const now = Date.now();
+
+    displayedRPM += (currentRPM - displayedRPM) * RPM_SMOOTH_FACTOR;
+
     if (swState === 1) {
         if (currentRPM > maxRpmInLap) maxRpmInLap = Math.round(currentRPM);
         document.getElementById('display').textContent = "TOTAL " + timeFormat(now - startTime);
         document.getElementById('display1').textContent = (isFrozen && now < freezeUntil) ? freezeDisplayTime : timeFormat(now - (lapStartTime || startTime));
     }
-    drawTacho(currentRPM);
+    drawTacho(displayedRPM);
     requestAnimationFrame(mainLoop);
 }
 
@@ -902,7 +907,7 @@ function drawTacho(rpm) {
 
     ctx.restore();
 
-    document.getElementById('rpm_val').textContent = Math.floor(rpm);
+    document.getElementById('rpm_val').textContent = Math.floor(currentRPM);
     document.getElementById('speed_val').textContent = Math.round(currentSpeedKmh);
     document.getElementById('max_speed_val').textContent = maxSpeedInLap;
 }
@@ -1098,7 +1103,7 @@ function timeFormat(ms) {
     const m = Math.floor(ms / 60000);
     const s = Math.floor((ms % 60000) / 1000);
     const ms2 = Math.floor(ms % 1000);
-    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}.${ms2.toString().padStart(3, '0')}`;
+    return `${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}.${ms2.toString().padStart(3,'0')}`;
 }
 
 window.addEventListener('resize', resizeCanvas);
