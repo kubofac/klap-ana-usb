@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>KLAP_ANA_BLE - V1.1</title>
+    <title>KLAP_ANA_BLE - V1.3</title>
     <style>
 :root { 
     --hrc-red: #E4002B; 
@@ -37,36 +37,41 @@ body, html {
     top: 0; 
     left: 0; 
     width: 100%; 
-    height: calc(100% - 55px); 
-    z-index: 1; 
+    height: calc(100% - 60px); 
+    z-index: 1;
+    touch-action: none;
 }
 
 #rpm_val { 
     position: absolute;
     left: 25vw;
-    top: calc((100dvh - 55px) * 0.52);
+    top: calc(50vh - 55px);
     transform: translate(-50%, -50%);
-    font-size: clamp(2.6rem, 9vh, 7rem);
+    font-size: clamp(3rem, 10vh, 8rem);
     font-weight: 900; 
     line-height: 1; 
     text-shadow: 2px 2px 4px rgba(255, 255, 255, 0.9);
     color: #000000;
     z-index: 20;
     text-align: center;
-    width: 260px;
+    width: 300px;
     pointer-events: none;
 }
 
-/* 左下に目立たなく表示する座標 */
+/* 左上に目立たなく表示する座標 */
 #coord_val {
     position: absolute;
     left: 10px;
-    bottom: 62px;
+    top: 10px;
+    max-width: calc(100vw - 20px);
     font-size: 10px;
     font-family: monospace;
     font-weight: normal;
     line-height: 1.2;
     color: rgba(0, 0, 0, 0.35);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     z-index: 25;
     pointer-events: none;
     user-select: none;
@@ -274,7 +279,8 @@ button.active {
         height: calc(100% - 40px);
     }
     #coord_val {
-        bottom: 45px;
+        top: 6px;
+        left: 8px;
         font-size: 9px;
     }
 }
@@ -334,6 +340,8 @@ button.active {
 const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 const PULSE_UUID = "f4deb353-a4cf-4ffb-badb-2a5f2e3bb630";
 const USB_PRIORITY_HOLD_MS = 2500;
+const MIN_TACHO_SCALE = 0.5;
+const MAX_TACHO_SCALE = 3.0;
 
 let swState = 0, startTime = 0, lapStartTime = 0, lapRecords = [], gpsPoints = [];
 let currentRPM = 0, currentTemp = null, device = null, nmeaBuffer = '', lastPos = null;
@@ -352,6 +360,16 @@ let bleDevice = null;
 let bleCharacteristic = null;
 let bleManualDisconnect = false;
 let wakeLock = null;
+
+// タコメーターの拡大・移動状態
+let tachoScale = 1.0;
+let tachoOffsetX = 0;
+let tachoOffsetY = 0;
+let activePointers = new Map();
+let pinchStartDist = 0;
+let pinchStartScale = 1.0;
+let pinchMidpoint = { x: 0, y: 0 };
+let lastTapTime = 0;
 
 function isUsbPositionActive(nowMs = Date.now()) {
     return Boolean(device && device.opened && lastUsbFixTime > 0 && (nowMs - lastUsbFixTime) <= USB_PRIORITY_HOLD_MS);
@@ -383,6 +401,94 @@ function resizeCanvas() {
     }
 }
 
+function resetTachoTransform() {
+    tachoScale = 1.0;
+    tachoOffsetX = 0;
+    tachoOffsetY = 0;
+}
+
+function getCanvasPoint(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / Math.max(1, rect.width);
+    const scaleY = canvas.height / Math.max(1, rect.height);
+    return {
+        x: (clientX - rect.left) * scaleX,
+        y: (clientY - rect.top) * scaleY
+    };
+}
+
+function zoomTachoAt(screenX, screenY, factor) {
+    const nextScale = Math.max(MIN_TACHO_SCALE, Math.min(MAX_TACHO_SCALE, tachoScale * factor));
+    const actualFactor = nextScale / tachoScale;
+    tachoOffsetX = screenX - actualFactor * (screenX - tachoOffsetX);
+    tachoOffsetY = screenY - actualFactor * (screenY - tachoOffsetY);
+    tachoScale = nextScale;
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    const pt = getCanvasPoint(e.clientX, e.clientY);
+    activePointers.set(e.pointerId, pt);
+
+    if (activePointers.size === 1) {
+        const now = Date.now();
+        if (now - lastTapTime < 300) {
+            resetTachoTransform();
+            lastTapTime = 0;
+        } else {
+            lastTapTime = now;
+        }
+    } else if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        pinchStartScale = tachoScale;
+        pinchMidpoint = {
+            x: (pts[0].x + pts[1].x) * 0.5,
+            y: (pts[0].y + pts[1].y) * 0.5
+        };
+    }
+});
+
+canvas.addEventListener('pointermove', (e) => {
+    if (!activePointers.has(e.pointerId)) return;
+    const prevPt = activePointers.get(e.pointerId);
+    const nextPt = getCanvasPoint(e.clientX, e.clientY);
+    activePointers.set(e.pointerId, nextPt);
+
+    if (activePointers.size === 1) {
+        tachoOffsetX += nextPt.x - prevPt.x;
+        tachoOffsetY += nextPt.y - prevPt.y;
+    } else if (activePointers.size === 2) {
+        const pts = Array.from(activePointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (pinchStartDist > 1) {
+            const targetScale = Math.max(MIN_TACHO_SCALE, Math.min(MAX_TACHO_SCALE, pinchStartScale * (dist / pinchStartDist)));
+            const ratio = targetScale / tachoScale;
+            tachoOffsetX = pinchMidpoint.x - ratio * (pinchMidpoint.x - tachoOffsetX);
+            tachoOffsetY = pinchMidpoint.y - ratio * (pinchMidpoint.y - tachoOffsetY);
+            tachoScale = targetScale;
+        }
+    }
+});
+
+function releasePointer(e) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) {
+        pinchStartDist = 0;
+    }
+}
+
+canvas.addEventListener('pointerup', releasePointer);
+canvas.addEventListener('pointercancel', releasePointer);
+canvas.addEventListener('dblclick', resetTachoTransform);
+
+canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const pt = getCanvasPoint(e.clientX, e.clientY);
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    zoomTachoAt(pt.x, pt.y, factor);
+}, { passive: false });
+
 function parseNmeaTime(timeStr) {
     if (!timeStr || timeStr.length < 6) return Date.now();
     const h = parseInt(timeStr.substring(0, 2), 10);
@@ -393,7 +499,6 @@ function parseNmeaTime(timeStr) {
     return now.getTime() + (s * 1000);
 }
 
-// --- BLE 13バイトパケット処理（USB優先時は位置・速度をスキップ） ---
 function handleBleTelemetryPacket(dataView) {
     if (!dataView || dataView.byteLength < 13) return;
 
@@ -402,7 +507,6 @@ function handleBleTelemetryPacket(dataView) {
     const hzVal = dataView.getUint16(11, true);
     const nowMs = Date.now();
 
-    // 1. 回転数（Hz -> RPM）
     const ppr = pulsePerRev > 0 ? pulsePerRev : 1;
     const rawRPM = (hzVal * 60) / ppr;
     if (rawRPM < 18000 && (lastValidRPM === 0 || Math.abs(rawRPM - lastValidRPM) < 3000)) {
@@ -410,14 +514,12 @@ function handleBleTelemetryPacket(dataView) {
         lastValidRPM = rawRPM;
     }
 
-    // 2. 水温（1秒ごとに表示更新、値は常に保持）
     currentTemp = tempC;
     if (nowMs - lastTempUpdateTime >= 1000) {
         document.getElementById('temp_val').textContent = currentTemp;
         lastTempUpdateTime = nowMs;
     }
 
-    // 3. USB GPSが優先有効な間はBLE側の座標・速度をスキップ
     if (isUsbPositionActive(nowMs)) {
         return;
     }
@@ -713,19 +815,19 @@ function mainLoop() {
     requestAnimationFrame(mainLoop);
 }
 
-// 高さ基準で真円計算するタコメーター描画
+// 元のサイズ・配置をベースにしつつ、タコメーター部分だけズーム＆パンを適用
 function drawTacho(rpm) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const w = canvas.width;
     const h = canvas.height;
 
-    const centerX = w * 0.25;
-    const centerY = h * 0.52;
+    ctx.save();
+    ctx.translate(tachoOffsetX, tachoOffsetY);
+    ctx.scale(tachoScale, tachoScale);
 
-    // 高さを基準に半径を決定し、左右の空きスペースに収まる上限も考慮して真円を維持
-    const heightBasedRadius = h * 0.42;
-    const maxWidthRadius = Math.max(30, Math.min(centerX - 16, (w * 0.5) - 16));
-    const radius = Math.max(24, Math.min(heightBasedRadius, maxWidthRadius));
+    const centerX = w * 0.25;
+    const centerY = h * 0.55;
+    const radius = Math.min(w, h) * 0.46;
 
     const startAngle = Math.PI * 0.75;
     const endAngle = Math.PI * 2.25;
@@ -733,18 +835,13 @@ function drawTacho(rpm) {
 
     const maxRpm = 14000;
     const segments = 70;
-    const arcWidth = Math.max(10, Math.min(24, radius * 0.16));
 
     ctx.beginPath();
     ctx.arc(centerX, centerY, radius, startAngle, endAngle);
     ctx.strokeStyle = '#dcdcdc';
-    ctx.lineWidth = arcWidth;
+    ctx.lineWidth = 24;
     ctx.lineCap = 'round';
     ctx.stroke();
-
-    const tickLen = Math.max(10, Math.min(20, radius * 0.13));
-    const labelOffset = Math.max(18, Math.min(30, radius * 0.21));
-    const fontSize = Math.max(11, Math.min(16, Math.round(radius * 0.11)));
 
     for (let i = 0; i <= segments; i++) {
         const prog = i / segments;
@@ -763,14 +860,14 @@ function drawTacho(rpm) {
         ctx.rotate(currentAngle);
 
         ctx.fillStyle = color;
-        ctx.fillRect(radius - tickLen * 0.5, -2, tickLen, 4);
+        ctx.fillRect(radius - 10, -2, 20, 4);
 
         if (i % 5 === 0 && currentSegmentRpm <= maxRpm) {
             ctx.save();
-            ctx.translate(radius - labelOffset, 0);
+            ctx.translate(radius - 30, 0);
             ctx.rotate(-currentAngle);
             ctx.fillStyle = "#000000";
-            ctx.font = `italic bold ${fontSize}px Arial`;
+            ctx.font = "italic bold 16px Arial";
             ctx.textAlign = "center";
             ctx.textBaseline = "middle";
             ctx.fillText(Math.round(currentSegmentRpm / 1000), 0, 0);
@@ -779,8 +876,7 @@ function drawTacho(rpm) {
         ctx.restore();
     }
 
-    const clampedRpm = Math.max(0, Math.min(rpm, maxRpm));
-    const needleAngle = startAngle + ((clampedRpm / maxRpm) * totalAngle);
+    const needleAngle = startAngle + ((rpm / maxRpm) * totalAngle);
     ctx.save();
     ctx.translate(centerX, centerY);
     ctx.rotate(needleAngle);
@@ -791,7 +887,7 @@ function drawTacho(rpm) {
     ctx.beginPath();
     ctx.moveTo(-10, 0);
     ctx.lineTo(0, -5);
-    ctx.lineTo(radius - arcWidth * 0.5, 0);
+    ctx.lineTo(radius - 12, 0);
     ctx.lineTo(0, 5);
     ctx.closePath();
     ctx.fillStyle = "#E4002B";
@@ -799,12 +895,14 @@ function drawTacho(rpm) {
     ctx.restore();
 
     ctx.beginPath();
-    ctx.arc(centerX, centerY, Math.max(6, Math.min(10, radius * 0.07)), 0, Math.PI * 2);
+    ctx.arc(centerX, centerY, 10, 0, Math.PI * 2);
     ctx.fillStyle = "#111";
     ctx.fill();
     ctx.strokeStyle = "#444";
     ctx.lineWidth = 2;
     ctx.stroke();
+
+    ctx.restore();
 
     document.getElementById('rpm_val').textContent = Math.floor(rpm);
     document.getElementById('speed_val').textContent = Math.round(currentSpeedKmh);
