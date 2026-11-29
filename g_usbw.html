@@ -62,7 +62,7 @@ body, html {
 #coord_val {
     position: absolute;
     left: 10px;
-    top: 10px;
+    top: 26px;
     max-width: calc(100vw - 20px);
     font-size: 10px;
     font-family: monospace;
@@ -279,7 +279,7 @@ button.active {
         height: calc(100% - 40px);
     }
     #coord_val {
-        top: 6px;
+        top: 18px;
         left: 8px;
         font-size: 9px;
     }
@@ -361,7 +361,6 @@ let bleCharacteristic = null;
 let bleManualDisconnect = false;
 let wakeLock = null;
 
-// タコメーターの拡大・移動状態
 let tachoScale = 1.0;
 let tachoOffsetX = 0;
 let tachoOffsetY = 0;
@@ -815,7 +814,6 @@ function mainLoop() {
     requestAnimationFrame(mainLoop);
 }
 
-// 元のサイズ・配置をベースにしつつ、タコメーター部分だけズーム＆パンを適用
 function drawTacho(rpm) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     const w = canvas.width;
