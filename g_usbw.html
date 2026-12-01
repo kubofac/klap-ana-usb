@@ -316,7 +316,7 @@ button.active {
     </div>
 
     <footer>
-        <button id="usbGpsBtn">USB GPS</button>
+        <button id="intGpsBtn">INT GPS</button>
         <button id="btConnect">BLE START</button>
         <button id="startBtn">TIMER</button>
         <button id="lapBtn">LAP/RESET</button>
@@ -339,13 +339,13 @@ button.active {
 'use strict';
 const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
 const PULSE_UUID = "f4deb353-a4cf-4ffb-badb-2a5f2e3bb630";
-const USB_PRIORITY_HOLD_MS = 2500;
+const BLE_PRIORITY_HOLD_MS = 2500;
 const MIN_TACHO_SCALE = 0.5;
 const MAX_TACHO_SCALE = 3.0;
 const RPM_SMOOTH_FACTOR = 0.15;
 
 let swState = 0, startTime = 0, lapStartTime = 0, lapRecords = [], gpsPoints = [];
-let currentRPM = 0, displayedRPM = 0, currentTemp = null, device = null, nmeaBuffer = '', lastPos = null;
+let currentRPM = 0, displayedRPM = 0, currentTemp = null, lastPos = null;
 let lines = { startLine: null, s1Line: null, s2Line: null, s3Line: null };
 let currentSpeedKmh = 0, maxSpeedInLap = 0, maxRpmInLap = 0;
 let isFrozen = false, freezeDisplayTime = "", freezeUntil = 0;
@@ -353,8 +353,9 @@ let pulsePerRev = 1, cooldownMs = 30000, validDirection = null;
 let s1_abs = 0, s2_abs = 0, s3_abs = 0, lastPassedSectorTime = 0;
 let sectorDirections = { s1: null, s2: null, s3: null };
 let lastTempUpdateTime = 0;
-let gpsWatchdogTimeout = null;
-let lastUsbFixTime = 0;
+
+let intGpsWatchId = null;
+let lastBleFixTime = 0;
 
 let bleDevice = null;
 let bleCharacteristic = null;
@@ -370,8 +371,14 @@ let pinchStartScale = 1.0;
 let pinchMidpoint = { x: 0, y: 0 };
 let lastTapTime = 0;
 
-function isUsbPositionActive(nowMs = Date.now()) {
-    return Boolean(device && device.opened && lastUsbFixTime > 0 && (nowMs - lastUsbFixTime) <= USB_PRIORITY_HOLD_MS);
+function isBlePositionActive(nowMs = Date.now()) {
+    return Boolean(
+        bleDevice &&
+        bleDevice.gatt &&
+        bleDevice.gatt.connected &&
+        lastBleFixTime > 0 &&
+        (nowMs - lastBleFixTime) <= BLE_PRIORITY_HOLD_MS
+    );
 }
 
 function updateCoordDisplay(lat, lon) {
@@ -381,10 +388,33 @@ function updateCoordDisplay(lat, lon) {
     }
 }
 
-function resetGpsButtonVisual() {
-    const btn = document.getElementById('usbGpsBtn');
-    btn.style.background = "#ffffff";
-    btn.style.color = "#000000";
+function setIntGpsButtonState(state) {
+    const btn = document.getElementById('intGpsBtn');
+    if (!btn) return;
+    if (state === 'fixed') {
+        btn.classList.add('active');
+        btn.textContent = "INT GPS";
+        btn.style.background = "var(--hrc-red)";
+        btn.style.color = "#fff";
+    } else if (state === 'waiting') {
+        btn.classList.add('active');
+        btn.textContent = "INT GPS";
+        btn.style.background = "var(--hrc-orange)";
+        btn.style.color = "#000";
+    } else {
+        btn.classList.remove('active');
+        btn.textContent = "INT GPS";
+        btn.style.background = "#ffffff";
+        btn.style.color = "#000000";
+    }
+}
+
+function stopInternalGps() {
+    if (intGpsWatchId !== null && 'geolocation' in navigator) {
+        navigator.geolocation.clearWatch(intGpsWatchId);
+    }
+    intGpsWatchId = null;
+    setIntGpsButtonState('off');
 }
 
 const canvas = document.getElementById('canvas');
@@ -488,16 +518,6 @@ canvas.addEventListener('wheel', (e) => {
     zoomTachoAt(pt.x, pt.y, factor);
 }, { passive: false });
 
-function parseNmeaTime(timeStr) {
-    if (!timeStr || timeStr.length < 6) return Date.now();
-    const h = parseInt(timeStr.substring(0, 2), 10);
-    const m = parseInt(timeStr.substring(2, 4), 10);
-    const s = parseFloat(timeStr.substring(4));
-    const now = new Date();
-    now.setUTCHours(h, m, 0, 0);
-    return now.getTime() + (s * 1000);
-}
-
 function handleBleTelemetryPacket(dataView) {
     if (!dataView || dataView.byteLength < 13) return;
 
@@ -506,7 +526,7 @@ function handleBleTelemetryPacket(dataView) {
     const hzVal = dataView.getUint16(11, true);
     const nowMs = Date.now();
 
-    // 1. 回転数（Hz -> RPM）：急変差額フィルターを外し、上限のみチェック
+    // 1. 回転数（Hz -> RPM）
     const ppr = pulsePerRev > 0 ? pulsePerRev : 1;
     const rawRPM = (hzVal * 60) / ppr;
     if (rawRPM >= 0 && rawRPM < 18000) {
@@ -520,11 +540,7 @@ function handleBleTelemetryPacket(dataView) {
         lastTempUpdateTime = nowMs;
     }
 
-    // 3. USB GPSが優先有効な間はBLE側の座標・速度をスキップ
-    if (isUsbPositionActive(nowMs)) {
-        return;
-    }
-
+    // 3. BLEから有効な位置情報が来た場合はBLEを優先
     const latRaw = dataView.getInt32(0, true);
     const lonRaw = dataView.getInt32(4, true);
     const lat = latRaw / 10000000.0;
@@ -532,6 +548,8 @@ function handleBleTelemetryPacket(dataView) {
     const hasCoords = (lat !== 0 || lon !== 0) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
 
     if (hasCoords) {
+        lastBleFixTime = nowMs;
+
         if (spdKmh < 200) {
             currentSpeedKmh = spdKmh;
             if (currentSpeedKmh > maxSpeedInLap) {
@@ -624,6 +642,7 @@ async function connectToBleDevice() {
 }
 
 function onDisconnected() {
+    lastBleFixTime = 0;
     document.getElementById('btConnect').classList.remove('active');
     if (!bleManualDisconnect) {
         setTimeout(connectToBleDevice, 500);
@@ -634,6 +653,7 @@ document.getElementById('btConnect').onclick = async function() {
     try {
         if (bleDevice && bleDevice.gatt && bleDevice.gatt.connected) {
             bleManualDisconnect = true;
+            lastBleFixTime = 0;
             if (bleCharacteristic) {
                 try { await bleCharacteristic.stopNotifications(); } catch (_) {}
             }
@@ -709,44 +729,70 @@ function getIntersection(p1, p2, line) {
     return null;
 }
 
-function parseNMEA(line) {
-    if (!line.includes('RMC') && !line.includes('GGA')) return;
-    const p = line.split(','), btn = document.getElementById('usbGpsBtn');
-    let fix = false;
-    const nowMs = Date.now();
-
-    if (line.includes('RMC') && p[2] === 'A') {
-        fix = true;
-        lastUsbFixTime = nowMs;
-        currentSpeedKmh = parseFloat(p[7]) * 1.852;
-        if (currentSpeedKmh > maxSpeedInLap) maxSpeedInLap = Math.round(currentSpeedKmh);
+document.getElementById('intGpsBtn').onclick = function() {
+    if (!('geolocation' in navigator)) {
+        alert("このブラウザは内部GPS（Geolocation）に非対応です。");
+        return;
     }
 
-    if (line.includes('GGA') && (p[6] !== '0' && p[6] !== '')) {
-        fix = true;
-        lastUsbFixTime = nowMs;
-        const gpsTime = parseNmeaTime(p[1]);
-        const lat = dmmToDec(p[2], p[3]);
-        const lon = dmmToDec(p[4], p[5]);
-
-        updateCoordDisplay(lat, lon);
-
-        const cur = {
-            lat: lat,
-            lon: lon,
-            rpm: currentRPM || 0,
-            speed: currentSpeedKmh || 0,
-            temp: currentTemp,
-            time: gpsTime
-        };
-
-        recordPositionAndCheckLines(cur);
-        lastPos = cur;
+    if (intGpsWatchId !== null) {
+        stopInternalGps();
+        return;
     }
 
-    btn.style.background = fix ? "var(--hrc-red)" : "var(--hrc-orange)";
-    btn.style.color = fix ? "#fff" : "#000";
-}
+    setIntGpsButtonState('waiting');
+
+    intGpsWatchId = navigator.geolocation.watchPosition(
+        (pos) => {
+            const nowMs = Date.now();
+            // BLEから有効な位置情報が来ている間はBLEを優先
+            if (isBlePositionActive(nowMs)) {
+                return;
+            }
+
+            const lat = pos.coords.latitude;
+            const lon = pos.coords.longitude;
+            if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+            const acc = pos.coords.accuracy;
+            setIntGpsButtonState((Number.isFinite(acc) && acc <= 25) ? 'fixed' : 'waiting');
+
+            if (typeof pos.coords.speed === 'number' && Number.isFinite(pos.coords.speed) && pos.coords.speed >= 0) {
+                const spdKmh = pos.coords.speed * 3.6;
+                if (spdKmh < 200) {
+                    currentSpeedKmh = spdKmh;
+                    if (currentSpeedKmh > maxSpeedInLap) {
+                        maxSpeedInLap = Math.round(currentSpeedKmh);
+                    }
+                }
+            }
+
+            updateCoordDisplay(lat, lon);
+
+            const cur = {
+                lat: lat,
+                lon: lon,
+                rpm: currentRPM || 0,
+                speed: currentSpeedKmh || 0,
+                temp: currentTemp,
+                time: nowMs
+            };
+
+            recordPositionAndCheckLines(cur);
+            lastPos = cur;
+        },
+        (err) => {
+            console.error("内部GPSエラー:", err);
+            alert("内部GPSエラー: " + err.message);
+            stopInternalGps();
+        },
+        {
+            enableHighAccuracy: true,
+            maximumAge: 0,
+            timeout: 20000
+        }
+    );
+};
 
 function processLap(hitTime, shouldFreeze = true) {
     const currentLapStartTime = lapStartTime || startTime;
@@ -939,83 +985,6 @@ document.getElementById('startBtn').onclick = function() {
     }
 };
 
-let isUsbLoopRunning = false;
-
-async function startUsbReadLoop() {
-    if (isUsbLoopRunning || !device) return;
-    isUsbLoopRunning = true;
-
-    const btn = document.getElementById('usbGpsBtn');
-    const endpoint = parseInt(localStorage.getItem('usb_endpoint'), 10) || 2;
-
-    try {
-        while (device && device.opened) {
-            const res = await device.transferIn(endpoint, 512);
-            if (res.data && res.data.byteLength > 0) {
-                const linesN = (nmeaBuffer + new TextDecoder().decode(res.data)).split(/\r?\n/);
-                nmeaBuffer = linesN.pop();
-                linesN.forEach(parseNMEA);
-
-                clearTimeout(gpsWatchdogTimeout);
-                gpsWatchdogTimeout = setTimeout(() => {
-                    btn.style.background = "var(--hrc-orange)";
-                    btn.style.color = "#000";
-                }, 2000);
-            }
-        }
-    } catch (e) {
-        console.error("USBループエラー:", e);
-    } finally {
-        isUsbLoopRunning = false;
-        if (device && device.opened) {
-            setTimeout(startUsbReadLoop, 100);
-        }
-    }
-}
-
-if ('usb' in navigator) {
-    navigator.usb.addEventListener('disconnect', (event) => {
-        if (device && event.device === device) {
-            clearTimeout(gpsWatchdogTimeout);
-            lastUsbFixTime = 0;
-            resetGpsButtonVisual();
-            device = null;
-            isUsbLoopRunning = false;
-        }
-    });
-}
-
-document.getElementById('usbGpsBtn').onclick = async function() {
-    try {
-        if (device && device.opened) {
-            clearTimeout(gpsWatchdogTimeout);
-            lastUsbFixTime = 0;
-            isUsbLoopRunning = false;
-            await device.close();
-            device = null;
-            resetGpsButtonVisual();
-            return;
-        }
-
-        device = await navigator.usb.requestDevice({ filters: [] });
-        await device.open();
-        await device.selectConfiguration(1);
-        await device.claimInterface(parseInt(localStorage.getItem('usb_interface'), 10) || 1);
-
-        this.style.background = "var(--hrc-orange)";
-        this.style.color = "#000";
-
-        startUsbReadLoop();
-    } catch (e) {
-        console.error("USB接続エラー:", e);
-        clearTimeout(gpsWatchdogTimeout);
-        lastUsbFixTime = 0;
-        resetGpsButtonVisual();
-        device = null;
-        isUsbLoopRunning = false;
-    }
-};
-
 document.getElementById('historyBtn').onclick = function() {
     if (lapRecords.length === 0) return;
     this.classList.add('active');
@@ -1039,27 +1008,34 @@ document.getElementById('gpxBtn').onclick = () => {
         return `${p1Lat},${localStorage.getItem(k + 'P1Lon')},${localStorage.getItem(k + 'P2Lat')},${localStorage.getItem(k + 'P2Lon')}`;
     };
     const lineData = `SL:${getL('startLine')}|S1:${getL('s1Line')}|S2:${getL('s2Line')}|S3:${getL('s3Line')}`;
+    const now = new Date();
 
     let gpx = `<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1" creator="KLAP_DEGI"
   xmlns="http://www.topografix.com/GPX/1/1"
   xmlns:v1="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">
   <metadata>
-    <time>${new Date().toISOString()}</time>
+    <time>${now.toISOString()}</time>
     <desc>LINE_DATA[${lineData}]</desc>
   </metadata>
   <trk>
-    <name>RaceLog_${new Date().toLocaleString()}</name>
+    <name>RaceLog_${now.toISOString()}</name>
     <trkseg>`;
 
     gpsPoints.forEach(p => {
-        const timeISO = new Date(p.time).toISOString();
-        const speedMS = (p.speed / 3.6).toFixed(2);
-        const rpmVal = Math.round(p.rpm || 0);
+        const lat = Number(p.lat);
+        const lon = Number(p.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+
+        const ptTime = Number.isFinite(Number(p.time)) ? Number(p.time) : now.getTime();
+        const timeISO = new Date(ptTime).toISOString();
+        const speedKmh = Number.isFinite(Number(p.speed)) ? Number(p.speed) : 0;
+        const speedMS = (speedKmh / 3.6).toFixed(2);
+        const rpmVal = Math.max(0, Math.round(Number(p.rpm) || 0));
         const tempTag = (p.temp !== null && p.temp !== undefined) ? `<temp>${p.temp}</temp>` : "";
 
         gpx += `
-      <trkpt lat="${p.lat}" lon="${p.lon}">
+      <trkpt lat="${lat}" lon="${lon}">
         <time>${timeISO}</time>
         <speed>${speedMS}</speed>
         <extensions>
@@ -1079,34 +1055,24 @@ document.getElementById('gpxBtn').onclick = () => {
     const blob = new Blob([gpx], { type: 'application/gpx+xml' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const now = new Date();
-    const fileName = `RaceLog_${now.getFullYear()}${String(now.getMonth()+1).padStart(2,'0')}${String(now.getDate()).padStart(2,'0')}_${String(now.getHours()).padStart(2,'0')}${String(now.getMinutes()).padStart(2,'0')}.gpx`;
+    const fileName = `RaceLog_${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}_${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}.gpx`;
 
     a.href = url;
     a.download = fileName;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
-
-function dmmToDec(d, dir) {
-    if (!d) return 0;
-    const dot = d.indexOf('.');
-    const deg = parseInt(d.substring(0, dot - 2), 10);
-    const min = parseFloat(d.substring(dot - 2));
-    return (dir === 'S' || dir === 'W') ? -(deg + min / 60) : (deg + min / 60);
-}
 
 function timeFormat(ms) {
     if (ms < 0) ms = 0;
     const m = Math.floor(ms / 60000);
     const s = Math.floor((ms % 60000) / 1000);
     const ms2 = Math.floor(ms % 1000);
-    return `${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}.${ms2.toString().padStart(3,'0')}`;
+    return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}.${ms2.toString().padStart(3, '0')}`;
 }
 
-window.addEventListener('resize', resizeCanvas);
 window.onload = () => {
     resizeCanvas();
     initLines();
