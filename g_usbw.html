@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>KLAP_ANA_BLE - V1.4</title>
+    <title>KLAP_ANA_BLE - V1.5</title>
     <style>
 :root { 
     --hrc-red: #E4002B; 
@@ -1086,6 +1086,172 @@ if ('serviceWorker' in navigator) {
             .catch(err => console.log('SW Register Failed!', err));
     });
 }
+</script>
+<script>
+// ---- USB接続 ----
+'use strict';
+// USB接続の追加。本体の </script> の後で読み込む
+// 受信形式: $KD,緯度x1e7,経度x1e7,速度km/h,水温,パルスHz
+(() => {
+    let usbOn = false, text = '', lastRx = 0;
+    const btn = document.createElement('button');
+    btn.id = 'usbBtn';
+    document.getElementById('btConnect').after(btn);
+
+    function show(label, bg, fg) {
+        btn.textContent = label;
+        btn.style.background = bg || '#ffffff';
+        btn.style.color = fg || '#000000';
+    }
+    show('USB START');
+
+    // USB受信中は内部GPSより優先する
+    const bleActive = isBlePositionActive;
+    isBlePositionActive = (now = Date.now()) =>
+        (usbOn && lastBleFixTime > 0 && now - lastBleFixTime <= BLE_PRIORITY_HOLD_MS) || bleActive(now);
+
+    // USBの1行をBLEと同じ13バイトにして、本体の処理へ渡す
+    function receive(chunk) {
+        const rows = (text + chunk).split('\n');
+        text = rows.pop().slice(-200);
+        for (const row of rows) {
+            const p = row.trim().split(',');
+            if (p[0] !== '$KD' || p.length !== 6) continue;
+            const v = p.slice(1).map(Number);
+            if (v.some(Number.isNaN)) continue;
+            const d = new DataView(new ArrayBuffer(13));
+            d.setInt32(0, v[0], true);
+            d.setInt32(4, v[1], true);
+            d.setUint16(8, v[2], true);
+            d.setUint8(10, v[3]);
+            d.setUint16(11, v[4], true);
+            lastRx = Date.now();
+            show('USB OK', '#E4002B', '#ffffff');
+            handleBleTelemetryPacket(d);
+        }
+    }
+
+    function stopped(msg) {
+        usbOn = false;
+        show('USB START');
+        if (msg) alert('USB: ' + msg);
+    }
+
+    async function startSerial() {  // PC
+        const port = await navigator.serial.requestPort();
+        await port.open({ baudRate: 115200 });
+        const reader = port.readable.getReader(), dec = new TextDecoder();
+        usbOn = true;
+        (async () => {
+            try {
+                for (;;) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    receive(dec.decode(value, { stream: true }));
+                }
+            } catch (e) { console.log(e); }
+            reader.releaseLock();
+            await port.close().catch(() => {});
+            stopped();
+        })();
+    }
+
+    async function startWebUsb() {  // Android
+        const dev = await navigator.usb.requestDevice({ filters: [] });
+        await dev.open();
+        if (!dev.configuration) await dev.selectConfiguration(1);
+        const ifs = dev.configuration.interfaces;
+        const isCp = dev.vendorId === 0x10C4;  // CP210x
+        const isCh = dev.vendorId === 0x1A86 && (dev.productId === 0x7523 || dev.productId === 0x5523);  // CH340
+        const cdc = !isCp && !isCh;
+        const data = cdc ? ifs.find(i => i.alternate.interfaceClass === 10) : ifs[0];
+        const ctrl = cdc ? ifs.find(i => i.alternate.interfaceClass === 2) : null;
+        if (!data) throw new Error('対応していないUSB機器です');
+        if (ctrl) await dev.claimInterface(ctrl.interfaceNumber);
+        await dev.claimInterface(data.interfaceNumber);
+        const out = (requestType, recipient, request, value, index, body) =>
+            dev.controlTransferOut({ requestType, recipient, request, value, index }, body);
+        const n = data.interfaceNumber;
+        if (isCp) {
+            await out('vendor', 'interface', 0x00, 1, n);
+            await out('vendor', 'interface', 0x1E, 0, n, new Uint32Array([115200]));
+            await out('vendor', 'interface', 0x03, 0x0800, n);
+        } else if (isCh) {
+            await out('vendor', 'device', 0xA1, 0, 0);
+            await out('vendor', 'device', 0x9A, 0x1312, 0xCC83);
+            await out('vendor', 'device', 0x9A, 0x2518, 0x00C3);
+            await out('vendor', 'device', 0xA4, 0xFF9F, 0);
+        } else if (ctrl) {
+            await out('class', 'interface', 0x22, 0x01, ctrl.interfaceNumber);
+        }
+        const ep = data.alternate.endpoints.find(e => e.direction === 'in' && e.type === 'bulk').endpointNumber;
+        const dec = new TextDecoder();
+        usbOn = true;
+        (async () => {
+            try {
+                while (dev.opened) {
+                    const res = await dev.transferIn(ep, 64);
+                    if (res.data) receive(dec.decode(res.data, { stream: true }));
+                }
+            } catch (e) { console.log(e); }
+            await dev.close().catch(() => {});
+            stopped();
+        })();
+    }
+
+    btn.onclick = async () => {
+        if (usbOn) return;
+        try {
+            if (!/Android/i.test(navigator.userAgent) && navigator.serial) await startSerial();
+            else if (navigator.usb) await startWebUsb();
+            else { alert('このブラウザはUSB接続に対応していません'); return; }
+            show('USB WAIT', '#FF7F00');
+            requestWakeLock();
+        } catch (e) {
+            if (e.name !== 'NotFoundError') stopped(e.message);
+        }
+    };
+
+    setInterval(() => {
+        if (usbOn && lastRx && Date.now() - lastRx > 2000) show('NO DATA', '#FF7F00');
+    }, 500);
+})();
+</script>
+<script>
+// ---- タコメーターの固定と記憶 ----
+(() => {
+    const rpm = document.getElementById('rpm_val');
+    let lastSaved = null;
+
+    // 保存した位置と大きさを戻す
+    try {
+        lastSaved = localStorage.getItem('tachoView');
+        const v = JSON.parse(lastSaved);
+        if (v && [v.s, v.x, v.y].every(Number.isFinite)) { tachoScale = v.s; tachoOffsetX = v.x; tachoOffsetY = v.y; }
+    } catch (_) {}
+
+    function update() {
+        // タイマー動作中は固定
+        const locked = swState === 1;
+        canvas.style.pointerEvents = locked ? 'none' : 'auto';
+        if (locked) activePointers.clear();
+
+        // 回転数の数字をメーターと一緒に動かす
+        const dx = tachoOffsetX + (tachoScale - 1) * rpm.offsetLeft;
+        const dy = tachoOffsetY + (tachoScale - 1) * rpm.offsetTop;
+        rpm.style.transform =
+            `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(${tachoScale})`;
+
+        // 変わったときだけ保存
+        const now = JSON.stringify({ s: tachoScale, x: tachoOffsetX, y: tachoOffsetY });
+        if (now !== lastSaved) {
+            try { localStorage.setItem('tachoView', now); } catch (_) {}
+            lastSaved = now;
+        }
+        requestAnimationFrame(update);
+    }
+    update();
+})();
 </script>
 </body>
 </html>
