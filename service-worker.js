@@ -1,4 +1,4 @@
-const CACHE_NAME = 'KLAP-ANA-USB-v1';
+const CACHE_NAME = 'KLAP-ANA-USB-v2';
 
 // アプリ本体の自ドメイン内静的ファイルのみキャッシュ
 const urlsToCache = [
